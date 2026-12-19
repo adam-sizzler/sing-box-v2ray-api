@@ -11,7 +11,6 @@ on:
   push:
     branches:
       - main
-      - dev
   schedule:
     - cron: "0 */12 * * *"
 
@@ -49,14 +48,14 @@ jobs:
           repository: ${{ env.UPSTREAM_REPO }}
           fetch-depth: 0
 
-      # Правило изоляции: всё, что выполняется НЕ с ветки main, получает
-      # суффикс -dev (v1.14.9-extended-2.7.5-dev != v1.14.9-extended-2.7.5).
+      # Этот workflow ВСЕГДА выпускает dev-релизы с суффиксом -dev.
+      # Суффикс захардкожен, чтобы dev-сборки никогда не пересекались
+      # с релизами upstream — ни по тегу, ни по заголовку.
       - name: Get requested or latest tag and derive release name
         id: get_tag
         shell: bash
         env:
           REQUESTED_VERSION: ${{ github.event.inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
           TAG_PATTERN: ${{ env.TAG_PATTERN }}
         run: |
           set -euo pipefail
@@ -91,12 +90,9 @@ jobs:
 
           UPSTREAM_TAG_NAME="v${UPSTREAM_VERSION}"
 
-          RELEASE_SUFFIX="-dev"
-          if [ "${REF_NAME}" = "main" ]; then
-            RELEASE_SUFFIX=""
-          fi
-
-          RELEASE_VERSION="${UPSTREAM_VERSION}${RELEASE_SUFFIX}"
+          # dev-суффикс захардкожен — не пересекаемся с upstream-релизами
+          # независимо от ветки/события, которым пришёл запуск.
+          RELEASE_VERSION="${UPSTREAM_VERSION}-dev"
           RELEASE_TAG_NAME="v${RELEASE_VERSION}"
 
           echo "Selected upstream tag is: ${UPSTREAM_TAG_NAME}"
@@ -212,17 +208,23 @@ jobs:
           # - { name: armv7, goarch: arm, goarm: "7" }
 
     steps:
-      - name: Checkout this repository (patches)
-        uses: actions/checkout@v6
-        with:
-          path: build-repo
-
+      # Апстрим чекаутится ПЕРВЫМ, без path — прямо в корень воркспейса.
       - name: Checkout shtorm-7/sing-box-extended
         uses: actions/checkout@v6
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ needs.calculate_version.outputs.upstream_tag_name }}
           fetch-depth: 0
+
+      # ВАЖНО: чекаут этого репозитория (патчи) — только ПОСЛЕ чекаута апстрима.
+      # actions/checkout без path клонирует репозиторий прямо в корень воркспейса
+      # и приводит его содержимое к состоянию чекаутимого репозитория: вложенный
+      # чекаут build-repo, сделанный раньше, при этом УДАЛЯЕТСЯ, и скрипт патчей
+      # перестаёт находиться (bash: ... No such file or directory, exit 127).
+      - name: Checkout this repository (patches)
+        uses: actions/checkout@v6
+        with:
+          path: build-repo
 
       - name: Apply custom sing-box-extended patches
         shell: bash
@@ -427,4 +429,4 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --title "${RELEASE_VERSION}" \
               --notes-file RELEASE_NOTES.md
-          fi 
+          fi
