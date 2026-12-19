@@ -1,0 +1,2972 @@
+diff -ruN singbox_orig/sing-box-stable/adapter/inbound/manager.go singbox_src/sing-box-stable/adapter/inbound/manager.go
+--- singbox_orig/sing-box-stable/adapter/inbound/manager.go	2026-12-18 18:47:25.107508689 +0000
++++ singbox_src/sing-box-stable/adapter/inbound/manager.go	2026-12-18 18:40:59.010272067 +0000
+@@ -44,7 +44,7 @@
+ func (m *Manager) Inbounds() []adapter.Inbound {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+-	return m.inbounds
++	return append([]adapter.Inbound(nil), m.inbounds...)
+ }
+ 
+ func (m *Manager) Get(tag string) (adapter.Inbound, bool) {
+diff -ruN singbox_orig/sing-box-stable/adapter/inbound.go singbox_src/sing-box-stable/adapter/inbound.go
+--- singbox_orig/sing-box-stable/adapter/inbound.go	2026-12-18 18:47:25.107508689 +0000
++++ singbox_src/sing-box-stable/adapter/inbound.go	2026-12-18 18:40:59.010272067 +0000
+@@ -22,6 +22,24 @@
+ 	Tag() string
+ }
+ 
++// RuntimeUserInbound is implemented by inbound protocols whose users can be
++// updated at runtime without restarting the listener or closing active sessions.
++//
++// The concrete user type depends on inbound Type():
++//   - vless: option.VLESSUser
++//   - vmess: option.VMessUser
++//   - trojan: option.TrojanUser
++//   - hysteria2: option.Hysteria2User
++//   - naive: auth.User
++//   - anytls: option.AnyTLSUser
++//   - shadowtls: option.ShadowTLSUser (version 3 only)
++type RuntimeUserInbound interface {
++	Inbound
++	AddUser(ctx context.Context, user any) error
++	RemoveUser(ctx context.Context, name string) error
++	ListUsers(ctx context.Context) []any
++}
++
+ type TCPInjectableInbound interface {
+ 	Inbound
+ 	ConnectionHandler
+diff -ruN singbox_orig/sing-box-stable/experimental/clashapi/inbound_users.go singbox_src/sing-box-stable/experimental/clashapi/inbound_users.go
+--- singbox_orig/sing-box-stable/experimental/clashapi/inbound_users.go	1970-01-01 00:00:00.000000000 +0000
++++ singbox_src/sing-box-stable/experimental/clashapi/inbound_users.go	2026-12-18 18:40:59.010272067 +0000
+@@ -0,0 +1,217 @@
++package clashapi
++
++import (
++	"net/http"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/auth"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/go-chi/render"
++)
++
++func inboundRouter(s *Server) http.Handler {
++	r := chi.NewRouter()
++	r.Get("/", s.listInbounds)
++	r.Get("/{tag}/users", s.listInboundUsers)
++	r.Post("/{tag}/users", s.addInboundUser)
++	r.Delete("/{tag}/users/{name}", s.removeInboundUser)
++	return r
++}
++
++func (s *Server) listInbounds(writer http.ResponseWriter, request *http.Request) {
++	if s.inbound == nil {
++		render.Status(request, http.StatusInternalServerError)
++		render.PlainText(writer, request, "inbound manager not available")
++		return
++	}
++	inbounds := s.inbound.Inbounds()
++	items := make([]render.M, 0, len(inbounds))
++	for _, inbound := range inbounds {
++		items = append(items, render.M{
++			"tag":  inbound.Tag(),
++			"type": inbound.Type(),
++		})
++	}
++	render.JSON(writer, request, render.M{
++		"inbounds": items,
++	})
++}
++
++func (s *Server) runtimeUserInbound(request *http.Request) (adapter.RuntimeUserInbound, error) {
++	if s.inbound == nil {
++		return nil, E.New("inbound manager not available")
++	}
++	tag := getEscapeParam(request, "tag")
++	inbound, loaded := s.inbound.Get(tag)
++	if !loaded {
++		return nil, E.New("inbound ", tag, " not found")
++	}
++	userInbound, loaded := inbound.(adapter.RuntimeUserInbound)
++	if !loaded {
++		return nil, E.New("inbound ", tag, " does not support runtime user management")
++	}
++	return userInbound, nil
++}
++
++func (s *Server) listInboundUsers(writer http.ResponseWriter, request *http.Request) {
++	inbound, err := s.runtimeUserInbound(request)
++	if err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++	render.JSON(writer, request, render.M{
++		"users": inbound.ListUsers(request.Context()),
++	})
++}
++
++func (s *Server) addInboundUser(writer http.ResponseWriter, request *http.Request) {
++	inbound, err := s.runtimeUserInbound(request)
++	if err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++
++	var user any
++	var userName string
++	switch inbound.Type() {
++	case C.TypeVLESS:
++		var typedUser option.VLESSUser
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	case C.TypeVMess:
++		var typedUser option.VMessUser
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	case C.TypeTrojan:
++		var typedUser option.TrojanUser
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	case C.TypeHysteria2:
++		var typedUser option.Hysteria2User
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	case C.TypeNaive:
++		var typedUser auth.User
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Username
++		}
++	case C.TypeAnyTLS:
++		var typedUser option.AnyTLSUser
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	case C.TypeShadowTLS:
++		var typedUser option.ShadowTLSUser
++		if err = render.DecodeJSON(request.Body, &typedUser); err == nil {
++			user = typedUser
++			userName = typedUser.Name
++		}
++	default:
++		err = E.New("unsupported inbound type: ", inbound.Type())
++	}
++	if err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++
++	if err = inbound.AddUser(request.Context(), user); err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++	s.registerRuntimeStatsUser(userName)
++	writer.WriteHeader(http.StatusCreated)
++}
++
++func (s *Server) removeInboundUser(writer http.ResponseWriter, request *http.Request) {
++	inbound, err := s.runtimeUserInbound(request)
++	if err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++	name := getEscapeParam(request, "name")
++	if err = inbound.RemoveUser(request.Context(), name); err != nil {
++		render.Status(request, http.StatusBadRequest)
++		render.PlainText(writer, request, err.Error())
++		return
++	}
++	s.unregisterRuntimeStatsUser(name)
++	writer.WriteHeader(http.StatusNoContent)
++}
++
++// registerRuntimeStatsUser adds a runtime-added user to the v2ray stats
++// service user filter, so its traffic is counted without a core restart.
++func (s *Server) registerRuntimeStatsUser(name string) {
++	if s == nil || name == "" {
++		return
++	}
++	v2rayServer := service.FromContext[adapter.V2RayServer](s.ctx)
++	if v2rayServer == nil {
++		return
++	}
++	tracker := v2rayServer.StatsService()
++	if tracker == nil {
++		return
++	}
++	if reg, ok := tracker.(interface{ RegisterStatsUser(string) }); ok {
++		reg.RegisterStatsUser(name)
++	}
++}
++
++// unregisterRuntimeStatsUser removes a runtime-removed user from the v2ray
++// stats service user filter.
++func (s *Server) unregisterRuntimeStatsUser(name string) {
++	if s == nil || name == "" {
++		return
++	}
++	v2rayServer := service.FromContext[adapter.V2RayServer](s.ctx)
++	if v2rayServer == nil {
++		return
++	}
++	tracker := v2rayServer.StatsService()
++	if tracker == nil {
++		return
++	}
++	if unreg, ok := tracker.(interface{ UnregisterStatsUser(string) }); ok {
++		unreg.UnregisterStatsUser(name)
++	}
++}
++
++// exodusMeta is the capability endpoint consumed by the Exodus node: it
++// reports whether this core supports runtime user management with stats
++// registration, so the node can decide between the hot path (no core
++// restart) and the legacy debounced restart path.
++func exodusMeta(s *Server) http.HandlerFunc {
++	return func(writer http.ResponseWriter, request *http.Request) {
++		v2rayServer := service.FromContext[adapter.V2RayServer](s.ctx)
++		statsRegistration := false
++		if v2rayServer != nil {
++			if tracker := v2rayServer.StatsService(); tracker != nil {
++				_, statsRegistration = tracker.(interface{ RegisterStatsUser(string) })
++			}
++		}
++		render.JSON(writer, request, render.M{
++			"runtime_users":      true,
++			"stats_registration": statsRegistration,
++		})
++	}
++}
+diff -ruN singbox_orig/sing-box-stable/experimental/clashapi/server.go singbox_src/sing-box-stable/experimental/clashapi/server.go
+--- singbox_orig/sing-box-stable/experimental/clashapi/server.go	2026-12-18 18:47:25.203508750 +0000
++++ singbox_src/sing-box-stable/experimental/clashapi/server.go	2026-12-18 18:41:23.968286282 +0000
+@@ -1,367 +1,373 @@
+ package clashapi
+ 
+ import (
+-	"bytes"
+-	"context"
+-	"errors"
+-	"net"
+-	"net/http"
+-	"os"
+-	"runtime"
+-	"strings"
+-	"syscall"
+-	"time"
+-
+-	"github.com/sagernet/cors"
+-	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing-box/common/trafficcontrol"
+-	"github.com/sagernet/sing-box/common/urltest"
+-	C "github.com/sagernet/sing-box/constant"
+-	"github.com/sagernet/sing-box/experimental"
+-	"github.com/sagernet/sing-box/experimental/clashmode"
+-	"github.com/sagernet/sing-box/log"
+-	"github.com/sagernet/sing-box/option"
+-	E "github.com/sagernet/sing/common/exceptions"
+-	"github.com/sagernet/sing/common/json"
+-	M "github.com/sagernet/sing/common/metadata"
+-	N "github.com/sagernet/sing/common/network"
+-	"github.com/sagernet/sing/service"
+-	"github.com/sagernet/sing/service/filemanager"
+-	"github.com/sagernet/ws"
+-	"github.com/sagernet/ws/wsutil"
++        "bytes"
++        "context"
++        "errors"
++        "net"
++        "net/http"
++        "os"
++        "runtime"
++        "strings"
++        "syscall"
++        "time"
++
++        "github.com/sagernet/cors"
++        "github.com/sagernet/sing-box/adapter"
++        "github.com/sagernet/sing-box/common/trafficcontrol"
++        "github.com/sagernet/sing-box/common/urltest"
++        C "github.com/sagernet/sing-box/constant"
++        "github.com/sagernet/sing-box/experimental"
++        "github.com/sagernet/sing-box/experimental/clashmode"
++        "github.com/sagernet/sing-box/log"
++        "github.com/sagernet/sing-box/option"
++        E "github.com/sagernet/sing/common/exceptions"
++        "github.com/sagernet/sing/common/json"
++        M "github.com/sagernet/sing/common/metadata"
++        N "github.com/sagernet/sing/common/network"
++        "github.com/sagernet/sing/service"
++        "github.com/sagernet/sing/service/filemanager"
++        "github.com/sagernet/ws"
++        "github.com/sagernet/ws/wsutil"
+ 
+-	"github.com/go-chi/chi/v5"
+-	"github.com/go-chi/render"
++        "github.com/go-chi/chi/v5"
++        "github.com/go-chi/render"
+ )
+ 
+ func init() {
+-	experimental.RegisterClashServerConstructor(NewServer)
++        experimental.RegisterClashServerConstructor(NewServer)
+ }
+ 
+ var _ adapter.LifecycleService = (*Server)(nil)
+ 
+ type Server struct {
+-	ctx            context.Context
+-	network        adapter.NetworkManager
+-	router         adapter.Router
+-	dnsRouter      adapter.DNSRouter
+-	outbound       adapter.OutboundManager
+-	endpoint       adapter.EndpointManager
+-	provider       adapter.ProviderManager
+-	logger         log.Logger
+-	httpServer     *http.Server
+-	trafficManager *trafficcontrol.Manager
+-	urlTestHistory *urltest.HistoryStorage
+-	clashMode      *clashmode.Manager
+-	logDebug       bool
+-
+-	externalController       bool
+-	externalUI               string
+-	externalUIDownloadURL    string
+-	externalUIDownloadDetour string
++        ctx            context.Context
++        network        adapter.NetworkManager
++        router         adapter.Router
++        dnsRouter      adapter.DNSRouter
++        inbound        adapter.InboundManager
++        outbound       adapter.OutboundManager
++        endpoint       adapter.EndpointManager
++        provider       adapter.ProviderManager
++        logger         log.Logger
++        logFactory     log.Factory
++        httpServer     *http.Server
++        trafficManager *trafficcontrol.Manager
++        urlTestHistory *urltest.HistoryStorage
++        clashMode      *clashmode.Manager
++        logDebug       bool
++
++        externalController       bool
++        externalUI               string
++        externalUIDownloadURL    string
++        externalUIDownloadDetour string
+ }
+ 
+ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.LifecycleService, error) {
+-	trafficManager := service.PtrFromContext[trafficcontrol.Manager](ctx)
+-	if trafficManager == nil {
+-		return nil, E.New("missing traffic manager")
+-	}
+-	urlTestHistory := service.PtrFromContext[urltest.HistoryStorage](ctx)
+-	if urlTestHistory == nil {
+-		return nil, E.New("missing URL test history storage")
+-	}
+-	clashMode := service.PtrFromContext[clashmode.Manager](ctx)
+-	if clashMode == nil {
+-		return nil, E.New("missing clash mode manager")
+-	}
+-	chiRouter := chi.NewRouter()
+-	s := &Server{
+-		ctx:       ctx,
+-		network:   service.FromContext[adapter.NetworkManager](ctx),
+-		router:    service.FromContext[adapter.Router](ctx),
+-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
+-		outbound:  service.FromContext[adapter.OutboundManager](ctx),
+-		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
+-		provider:  service.FromContext[adapter.ProviderManager](ctx),
+-		logger:    logFactory.NewLogger("clash-api"),
+-		httpServer: &http.Server{
+-			Addr:    options.ExternalController,
+-			Handler: chiRouter,
+-		},
+-		trafficManager:           trafficManager,
+-		urlTestHistory:           urlTestHistory,
+-		clashMode:                clashMode,
+-		logDebug:                 logFactory.Level() >= log.LevelDebug,
+-		externalController:       options.ExternalController != "",
+-		externalUIDownloadURL:    options.ExternalUIDownloadURL,
+-		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
+-	}
+-	//goland:noinspection GoDeprecation
+-	//nolint:staticcheck
+-	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
+-		return nil, E.New("cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead.")
+-	}
+-	allowedOrigins := options.AccessControlAllowOrigin
+-	if len(allowedOrigins) == 0 {
+-		allowedOrigins = []string{"*"}
+-	}
+-	cors := cors.New(cors.Options{
+-		AllowedOrigins:      allowedOrigins,
+-		AllowedMethods:      []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+-		AllowedHeaders:      []string{"Content-Type", "Authorization"},
+-		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
+-		MaxAge:              300,
+-	})
+-	chiRouter.Use(cors.Handler)
+-	chiRouter.Group(func(r chi.Router) {
+-		r.Use(authentication(options.Secret))
+-		r.Get("/", hello(options.ExternalUI != ""))
+-		r.Get("/logs", getLogs(s.ctx, logFactory))
+-		r.Get("/traffic", traffic(s.ctx, trafficManager))
+-		r.Get("/version", version)
+-		r.Mount("/configs", configRouter(s, logFactory))
+-		r.Mount("/proxies", proxyRouter(s, s.router))
+-		r.Mount("/rules", ruleRouter(s.router))
+-		r.Mount("/connections", connectionRouter(s.ctx, s.network, trafficManager))
+-		r.Mount("/providers/proxies", proxyProviderRouter(s))
+-		r.Mount("/providers/rules", ruleProviderRouter())
+-		r.Mount("/script", scriptRouter())
+-		r.Mount("/profile", profileRouter())
+-		r.Mount("/cache", cacheRouter(ctx))
+-		r.Mount("/dns", dnsRouter(s.dnsRouter))
+-
+-		s.setupMetaAPI(r)
+-	})
+-	if options.ExternalUI != "" {
+-		s.externalUI = filemanager.BasePath(ctx, os.ExpandEnv(options.ExternalUI))
+-		_, err := filemanager.ReadDir(ctx, s.externalUI)
+-		if err != nil && !os.IsNotExist(err) {
+-			return nil, E.Cause(err, "read external UI directory")
+-		}
+-		chiRouter.Group(func(r chi.Router) {
+-			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
+-			r.Handle("/ui/*", http.StripPrefix("/ui/", http.FileServer(Dir(s.externalUI))))
+-		})
+-	}
+-	return s, nil
++        trafficManager := service.PtrFromContext[trafficcontrol.Manager](ctx)
++        if trafficManager == nil {
++                return nil, E.New("missing traffic manager")
++        }
++        urlTestHistory := service.PtrFromContext[urltest.HistoryStorage](ctx)
++        if urlTestHistory == nil {
++                return nil, E.New("missing URL test history storage")
++        }
++        clashMode := service.PtrFromContext[clashmode.Manager](ctx)
++        if clashMode == nil {
++                return nil, E.New("missing clash mode manager")
++        }
++        chiRouter := chi.NewRouter()
++        s := &Server{
++                ctx:        ctx,
++                network:    service.FromContext[adapter.NetworkManager](ctx),
++                router:     service.FromContext[adapter.Router](ctx),
++                dnsRouter:  service.FromContext[adapter.DNSRouter](ctx),
++                inbound:    service.FromContext[adapter.InboundManager](ctx),
++                outbound:   service.FromContext[adapter.OutboundManager](ctx),
++                endpoint:   service.FromContext[adapter.EndpointManager](ctx),
++                provider:   service.FromContext[adapter.ProviderManager](ctx),
++                logger:     logFactory.NewLogger("clash-api"),
++                logFactory: logFactory,
++                httpServer: &http.Server{
++                        Addr:    options.ExternalController,
++                        Handler: chiRouter,
++                },
++                trafficManager:           trafficManager,
++                urlTestHistory:           urlTestHistory,
++                clashMode:                clashMode,
++                logDebug:                 logFactory.Level() >= log.LevelDebug,
++                externalController:       options.ExternalController != "",
++                externalUIDownloadURL:    options.ExternalUIDownloadURL,
++                externalUIDownloadDetour: options.ExternalUIDownloadDetour,
++        }
++        //goland:noinspection GoDeprecation
++        //nolint:staticcheck
++        if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
++                return nil, E.New("cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead.")
++        }
++        allowedOrigins := options.AccessControlAllowOrigin
++        if len(allowedOrigins) == 0 {
++                allowedOrigins = []string{"*"}
++        }
++        cors := cors.New(cors.Options{
++                AllowedOrigins:      allowedOrigins,
++                AllowedMethods:      []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
++                AllowedHeaders:      []string{"Content-Type", "Authorization"},
++                AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
++                MaxAge:              300,
++        })
++        chiRouter.Use(cors.Handler)
++        chiRouter.Group(func(r chi.Router) {
++                r.Use(authentication(options.Secret))
++                r.Get("/", hello(options.ExternalUI != ""))
++                r.Get("/logs", getLogs(s.ctx, logFactory))
++                r.Get("/traffic", traffic(s.ctx, trafficManager))
++                r.Get("/version", version)
++                r.Mount("/configs", configRouter(s, logFactory))
++                r.Mount("/proxies", proxyRouter(s, s.router))
++                r.Mount("/inbounds", inboundRouter(s))
++                r.Get("/exodus", exodusMeta(s))
++                r.Mount("/rules", ruleRouter(s.router))
++                r.Mount("/connections", connectionRouter(s.ctx, s.network, trafficManager))
++                r.Mount("/providers/proxies", proxyProviderRouter(s))
++                r.Mount("/providers/rules", ruleProviderRouter())
++                r.Mount("/script", scriptRouter())
++                r.Mount("/profile", profileRouter())
++                r.Mount("/cache", cacheRouter(ctx))
++                r.Mount("/dns", dnsRouter(s.dnsRouter))
++
++                s.setupMetaAPI(r)
++        })
++        if options.ExternalUI != "" {
++                s.externalUI = filemanager.BasePath(ctx, os.ExpandEnv(options.ExternalUI))
++                _, err := filemanager.ReadDir(ctx, s.externalUI)
++                if err != nil && !os.IsNotExist(err) {
++                        return nil, E.Cause(err, "read external UI directory")
++                }
++                chiRouter.Group(func(r chi.Router) {
++                        r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
++                        r.Handle("/ui/*", http.StripPrefix("/ui/", http.FileServer(Dir(s.externalUI))))
++                })
++        }
++        return s, nil
+ }
+ 
+ func (s *Server) Name() string {
+-	return "clash server"
++        return "clash server"
+ }
+ 
+ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+-	if stage != adapter.StartStateStarted {
+-		return nil
+-	}
+-	if s.externalController {
+-		s.checkAndDownloadExternalUI()
+-		var (
+-			listener net.Listener
+-			err      error
+-		)
+-		for range 3 {
+-			listener, err = net.Listen(M.NetworkFromNetAddr(N.NetworkTCP, M.ParseSocksaddr(s.httpServer.Addr).Addr), s.httpServer.Addr)
+-			if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
+-				time.Sleep(100 * time.Millisecond)
+-				continue
+-			}
+-			break
+-		}
+-		if err != nil {
+-			return E.Cause(err, "external controller listen error")
+-		}
+-		scope.Add(s.httpServer.Close)
+-		s.logger.Notice("restful api listening at ", listener.Addr())
+-		go func() {
+-			err = s.httpServer.Serve(listener)
+-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+-				s.logger.Error("external controller serve error: ", err)
+-			}
+-		}()
+-	}
+-	return nil
++        if stage != adapter.StartStateStarted {
++                return nil
++        }
++        if s.externalController {
++                s.checkAndDownloadExternalUI()
++                var (
++                        listener net.Listener
++                        err      error
++                )
++                for range 3 {
++                        listener, err = net.Listen(M.NetworkFromNetAddr(N.NetworkTCP, M.ParseSocksaddr(s.httpServer.Addr).Addr), s.httpServer.Addr)
++                        if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
++                                time.Sleep(100 * time.Millisecond)
++                                continue
++                        }
++                        break
++                }
++                if err != nil {
++                        return E.Cause(err, "external controller listen error")
++                }
++                scope.Add(s.httpServer.Close)
++                s.logger.Notice("restful api listening at ", listener.Addr())
++                go func() {
++                        err = s.httpServer.Serve(listener)
++                        if err != nil && !errors.Is(err, http.ErrServerClosed) {
++                                s.logger.Error("external controller serve error: ", err)
++                        }
++                }()
++        }
++        return nil
+ }
+ 
+ func authentication(serverSecret string) func(next http.Handler) http.Handler {
+-	return func(next http.Handler) http.Handler {
+-		fn := func(w http.ResponseWriter, r *http.Request) {
+-			if serverSecret == "" {
+-				next.ServeHTTP(w, r)
+-				return
+-			}
+-
+-			// Browser websocket not support custom header
+-			if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
+-				token := r.URL.Query().Get("token")
+-				if token != serverSecret {
+-					render.Status(r, http.StatusUnauthorized)
+-					render.JSON(w, r, ErrUnauthorized)
+-					return
+-				}
+-				next.ServeHTTP(w, r)
+-				return
+-			}
+-
+-			header := r.Header.Get("Authorization")
+-			bearer, token, found := strings.Cut(header, " ")
+-
+-			hasInvalidHeader := bearer != "Bearer"
+-			hasInvalidSecret := !found || token != serverSecret
+-			if hasInvalidHeader || hasInvalidSecret {
+-				render.Status(r, http.StatusUnauthorized)
+-				render.JSON(w, r, ErrUnauthorized)
+-				return
+-			}
+-			next.ServeHTTP(w, r)
+-		}
+-		return http.HandlerFunc(fn)
+-	}
++        return func(next http.Handler) http.Handler {
++                fn := func(w http.ResponseWriter, r *http.Request) {
++                        if serverSecret == "" {
++                                next.ServeHTTP(w, r)
++                                return
++                        }
++
++                        // Browser websocket not support custom header
++                        if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
++                                token := r.URL.Query().Get("token")
++                                if token != serverSecret {
++                                        render.Status(r, http.StatusUnauthorized)
++                                        render.JSON(w, r, ErrUnauthorized)
++                                        return
++                                }
++                                next.ServeHTTP(w, r)
++                                return
++                        }
++
++                        header := r.Header.Get("Authorization")
++                        bearer, token, found := strings.Cut(header, " ")
++
++                        hasInvalidHeader := bearer != "Bearer"
++                        hasInvalidSecret := !found || token != serverSecret
++                        if hasInvalidHeader || hasInvalidSecret {
++                                render.Status(r, http.StatusUnauthorized)
++                                render.JSON(w, r, ErrUnauthorized)
++                                return
++                        }
++                        next.ServeHTTP(w, r)
++                }
++                return http.HandlerFunc(fn)
++        }
+ }
+ 
+ func hello(redirect bool) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		contentType := r.Header.Get("Content-Type")
+-		if !redirect || contentType == "application/json" {
+-			render.JSON(w, r, render.M{"hello": "clash"})
+-		} else {
+-			http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+-		}
+-	}
++        return func(w http.ResponseWriter, r *http.Request) {
++                contentType := r.Header.Get("Content-Type")
++                if !redirect || contentType == "application/json" {
++                        render.JSON(w, r, render.M{"hello": "clash"})
++                } else {
++                        http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
++                }
++        }
+ }
+ 
+ type Traffic struct {
+-	Up   int64 `json:"up"`
+-	Down int64 `json:"down"`
++        Up   int64 `json:"up"`
++        Down int64 `json:"down"`
+ }
+ 
+ func traffic(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		var conn net.Conn
+-		if r.Header.Get("Upgrade") == "websocket" {
+-			var err error
+-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+-			if err != nil {
+-				return
+-			}
+-			defer conn.Close()
+-		}
+-
+-		if conn == nil {
+-			w.Header().Set("Content-Type", "application/json")
+-			render.Status(r, http.StatusOK)
+-		}
+-
+-		tick := time.NewTicker(time.Second)
+-		defer tick.Stop()
+-		buf := &bytes.Buffer{}
+-		uploadTotal, downloadTotal := trafficManager.Total()
+-		for {
+-			select {
+-			case <-ctx.Done():
+-				return
+-			case <-tick.C:
+-			}
+-			buf.Reset()
+-			uploadTotalNew, downloadTotalNew := trafficManager.Total()
+-			err := json.NewEncoder(buf).Encode(Traffic{
+-				Up:   uploadTotalNew - uploadTotal,
+-				Down: downloadTotalNew - downloadTotal,
+-			})
+-			if err != nil {
+-				break
+-			}
+-			if conn == nil {
+-				_, err = w.Write(buf.Bytes())
+-				w.(http.Flusher).Flush()
+-			} else {
+-				err = wsutil.WriteServerText(conn, buf.Bytes())
+-			}
+-			if err != nil {
+-				break
+-			}
+-
+-			uploadTotal = uploadTotalNew
+-			downloadTotal = downloadTotalNew
+-		}
+-	}
++        return func(w http.ResponseWriter, r *http.Request) {
++                var conn net.Conn
++                if r.Header.Get("Upgrade") == "websocket" {
++                        var err error
++                        conn, _, _, err = ws.UpgradeHTTP(r, w)
++                        if err != nil {
++                                return
++                        }
++                        defer conn.Close()
++                }
++
++                if conn == nil {
++                        w.Header().Set("Content-Type", "application/json")
++                        render.Status(r, http.StatusOK)
++                }
++
++                tick := time.NewTicker(time.Second)
++                defer tick.Stop()
++                buf := &bytes.Buffer{}
++                uploadTotal, downloadTotal := trafficManager.Total()
++                for {
++                        select {
++                        case <-ctx.Done():
++                                return
++                        case <-tick.C:
++                        }
++                        buf.Reset()
++                        uploadTotalNew, downloadTotalNew := trafficManager.Total()
++                        err := json.NewEncoder(buf).Encode(Traffic{
++                                Up:   uploadTotalNew - uploadTotal,
++                                Down: downloadTotalNew - downloadTotal,
++                        })
++                        if err != nil {
++                                break
++                        }
++                        if conn == nil {
++                                _, err = w.Write(buf.Bytes())
++                                w.(http.Flusher).Flush()
++                        } else {
++                                err = wsutil.WriteServerText(conn, buf.Bytes())
++                        }
++                        if err != nil {
++                                break
++                        }
++
++                        uploadTotal = uploadTotalNew
++                        downloadTotal = downloadTotalNew
++                }
++        }
+ }
+ 
+ type Log struct {
+-	Type    string `json:"type"`
+-	Payload string `json:"payload"`
++        Type    string `json:"type"`
++        Payload string `json:"payload"`
+ }
+ 
+ func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		levelText := r.URL.Query().Get("level")
+-		if levelText == "" {
+-			levelText = "info"
+-		}
+-
+-		level, ok := log.ParseLevel(levelText)
+-		if ok != nil {
+-			render.Status(r, http.StatusBadRequest)
+-			render.JSON(w, r, ErrBadRequest)
+-			return
+-		}
+-
+-		subscription, done, err := logFactory.Subscribe()
+-		if err != nil {
+-			render.Status(r, http.StatusNoContent)
+-			return
+-		}
+-		defer logFactory.UnSubscribe(subscription)
+-
+-		var conn net.Conn
+-		if r.Header.Get("Upgrade") == "websocket" {
+-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+-			if err != nil {
+-				return
+-			}
+-			defer conn.Close()
+-		}
+-
+-		if conn == nil {
+-			w.Header().Set("Content-Type", "application/json")
+-			render.Status(r, http.StatusOK)
+-		}
+-
+-		buf := &bytes.Buffer{}
+-		var logEntry log.Entry
+-		for {
+-			select {
+-			case <-ctx.Done():
+-				return
+-			case <-done:
+-				return
+-			case logEntry = <-subscription:
+-			}
+-			if logEntry.Level > level {
+-				continue
+-			}
+-			buf.Reset()
+-			err = json.NewEncoder(buf).Encode(Log{
+-				Type:    log.FormatLevel(logEntry.Level),
+-				Payload: logEntry.Message,
+-			})
+-			if err != nil {
+-				break
+-			}
+-			if conn == nil {
+-				_, err = w.Write(buf.Bytes())
+-				w.(http.Flusher).Flush()
+-			} else {
+-				err = wsutil.WriteServerText(conn, buf.Bytes())
+-			}
+-
+-			if err != nil {
+-				break
+-			}
+-		}
+-	}
++        return func(w http.ResponseWriter, r *http.Request) {
++                levelText := r.URL.Query().Get("level")
++                if levelText == "" {
++                        levelText = "info"
++                }
++
++                level, ok := log.ParseLevel(levelText)
++                if ok != nil {
++                        render.Status(r, http.StatusBadRequest)
++                        render.JSON(w, r, ErrBadRequest)
++                        return
++                }
++
++                subscription, done, err := logFactory.Subscribe()
++                if err != nil {
++                        render.Status(r, http.StatusNoContent)
++                        return
++                }
++                defer logFactory.UnSubscribe(subscription)
++
++                var conn net.Conn
++                if r.Header.Get("Upgrade") == "websocket" {
++                        conn, _, _, err = ws.UpgradeHTTP(r, w)
++                        if err != nil {
++                                return
++                        }
++                        defer conn.Close()
++                }
++
++                if conn == nil {
++                        w.Header().Set("Content-Type", "application/json")
++                        render.Status(r, http.StatusOK)
++                }
++
++                buf := &bytes.Buffer{}
++                var logEntry log.Entry
++                for {
++                        select {
++                        case <-ctx.Done():
++                                return
++                        case <-done:
++                                return
++                        case logEntry = <-subscription:
++                        }
++                        if logEntry.Level > level {
++                                continue
++                        }
++                        buf.Reset()
++                        err = json.NewEncoder(buf).Encode(Log{
++                                Type:    log.FormatLevel(logEntry.Level),
++                                Payload: logEntry.Message,
++                        })
++                        if err != nil {
++                                break
++                        }
++                        if conn == nil {
++                                _, err = w.Write(buf.Bytes())
++                                w.(http.Flusher).Flush()
++                        } else {
++                                err = wsutil.WriteServerText(conn, buf.Bytes())
++                        }
++
++                        if err != nil {
++                                break
++                        }
++                }
++        }
+ }
+ 
+ func version(w http.ResponseWriter, r *http.Request) {
+-	render.JSON(w, r, render.M{"version": "sing-box " + C.Version, "premium": true, "meta": true})
++        render.JSON(w, r, render.M{"version": "sing-box " + C.Version, "premium": true, "meta": true})
+ }
+diff -ruN singbox_orig/sing-box-stable/experimental/v2rayapi/stats.go singbox_src/sing-box-stable/experimental/v2rayapi/stats.go
+--- singbox_orig/sing-box-stable/experimental/v2rayapi/stats.go	2026-12-18 18:47:25.207508752 +0000
++++ singbox_src/sing-box-stable/experimental/v2rayapi/stats.go	2026-12-18 18:40:59.010272067 +0000
+@@ -28,12 +28,13 @@
+ )
+ 
+ type StatsService struct {
+-	createdAt time.Time
+-	inbounds  map[string]bool
+-	outbounds map[string]bool
+-	users     map[string]bool
+-	access    sync.Mutex
+-	counters  map[string]*atomic.Int64
++	createdAt   time.Time
++	inbounds    map[string]bool
++	outbounds   map[string]bool
++	users       map[string]bool
++	usersAccess sync.RWMutex
++	access      sync.Mutex
++	counters    map[string]*atomic.Int64
+ }
+ 
+ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
+@@ -69,7 +70,7 @@
+ 	var writeCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countUser(user)
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return conn
+ 	}
+@@ -98,7 +99,7 @@
+ 	var writeCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countUser(user)
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return conn
+ 	}
+@@ -127,7 +128,7 @@
+ 	var downlinkCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countUser(user)
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return nil
+ 	}
+@@ -268,6 +269,49 @@
+ func (s *StatsService) mustEmbedUnimplementedStatsServiceServer() {
+ }
+ 
++// countUser reports whether the user's traffic must be counted. The users map
++// is mutated at runtime by RegisterStatsUser/UnregisterStatsUser (runtime user
++// management via the Clash API), so reads take the read lock.
++func (s *StatsService) countUser(user string) bool {
++	s.usersAccess.RLock()
++	defer s.usersAccess.RUnlock()
++	return user != "" && s.users[user]
++}
++
++// RegisterStatsUser adds a user to the stats user filter at runtime, so the
++// traffic of a user added through the runtime user management API (without a
++// core restart) is counted exactly like the traffic of a startup user.
++func (s *StatsService) RegisterStatsUser(name string) {
++	if s == nil || name == "" {
++		return
++	}
++	s.usersAccess.Lock()
++	s.users[name] = true
++	s.usersAccess.Unlock()
++}
++
++// UnregisterStatsUser removes a user from the stats user filter. Existing
++// counters of the user are kept (they report the traffic accumulated until
++// the removal and stop growing after the user can no longer authenticate).
++func (s *StatsService) UnregisterStatsUser(name string) {
++	if s == nil || name == "" {
++		return
++	}
++	s.usersAccess.Lock()
++	delete(s.users, name)
++	s.usersAccess.Unlock()
++}
++
++// StatsUserRegistered reports whether the user is currently counted.
++func (s *StatsService) StatsUserRegistered(name string) bool {
++	if s == nil {
++		return false
++	}
++	s.usersAccess.RLock()
++	defer s.usersAccess.RUnlock()
++	return s.users[name]
++}
++
+ //nolint:staticcheck
+ func (s *StatsService) loadOrCreateCounter(name string) *atomic.Int64 {
+ 	counter, loaded := s.counters[name]
+diff -ruN singbox_orig/sing-box-stable/experimental/v2rayapi/stats_runtime_test.go singbox_src/sing-box-stable/experimental/v2rayapi/stats_runtime_test.go
+--- singbox_orig/sing-box-stable/experimental/v2rayapi/stats_runtime_test.go	1970-01-01 00:00:00.000000000 +0000
++++ singbox_src/sing-box-stable/experimental/v2rayapi/stats_runtime_test.go	2026-12-18 18:40:59.010272067 +0000
+@@ -0,0 +1,77 @@
++package v2rayapi
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++)
++
++type testStatsOutbound struct {
++	adapter.Outbound
++}
++
++func (o testStatsOutbound) Tag() string { return "test-outbound" }
++
++func TestRegisterStatsUserCountsTrafficWithoutRestart(t *testing.T) {
++	s := NewStatsService(option.V2RayStatsServiceOptions{
++		Enabled:  true,
++		Inbounds: []string{"test-in"},
++		Users:    []string{"startup-user"},
++	})
++
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	metadata := adapter.InboundContext{
++		Inbound: "test-in",
++		User:    "hot-added",
++	}
++
++	// Before registration the runtime-added user is not counted: no user
++	// counter exists for it (the connection may still be wrapped with the
++	// inbound counters — inbound counting is independent of user counting).
++	_ = s.RoutedConnection(context.Background(), server, metadata, nil, testStatsOutbound{})
++	if _, err := s.GetStats(context.Background(), &GetStatsRequest{Name: "user>>>hot-added>>>traffic>>>uplink"}); err == nil {
++		t.Fatal("hot user must not have a counter before RegisterStatsUser")
++	}
++
++	// After registration the same user is counted like a startup user.
++	s.RegisterStatsUser("hot-added")
++	if !s.StatsUserRegistered("hot-added") {
++		t.Fatal("user must be registered")
++	}
++	_ = s.RoutedConnection(context.Background(), server, metadata, nil, testStatsOutbound{})
++	if _, err := s.GetStats(context.Background(), &GetStatsRequest{Name: "user>>>hot-added>>>traffic>>>uplink"}); err != nil {
++		t.Fatalf("registered user must be counted: %v", err)
++	}
++
++	// Startup users keep being counted.
++	if !s.StatsUserRegistered("startup-user") {
++		t.Fatal("startup user must stay registered")
++	}
++}
++
++func TestUnregisterStatsUserStopsCounting(t *testing.T) {
++	s := NewStatsService(option.V2RayStatsServiceOptions{
++		Enabled: true,
++		Users:   []string{"startup-user"},
++	})
++
++	s.RegisterStatsUser("temp-user")
++	if !s.StatsUserRegistered("temp-user") {
++		t.Fatal("user must be registered")
++	}
++
++	s.UnregisterStatsUser("temp-user")
++	if s.StatsUserRegistered("temp-user") {
++		t.Fatal("user must be unregistered")
++	}
++
++	if s.countUser("temp-user") {
++		t.Fatal("unregistered user must not be counted")
++	}
++}
+diff -ruN singbox_orig/sing-box-stable/protocol/anytls/inbound.go singbox_src/sing-box-stable/protocol/anytls/inbound.go
+--- singbox_orig/sing-box-stable/protocol/anytls/inbound.go	2026-12-18 18:47:25.221508761 +0000
++++ singbox_src/sing-box-stable/protocol/anytls/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"net"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -28,6 +29,8 @@
+ 	inbound.Register[option.AnyTLSInboundOptions](registry, C.TypeAnyTLS, NewInbound)
+ }
+ 
++var _ adapter.RuntimeUserInbound = (*Inbound)(nil)
++
+ type Inbound struct {
+ 	inbound.Adapter
+ 	tlsConfig tls.ServerConfig
+@@ -35,6 +38,10 @@
+ 	logger    logger.ContextLogger
+ 	listener  *listener.Listener
+ 	service   *anytls.Service
++	// usersAccess guards users. The anytls service keeps a password-to-name
++	// map, so pushing a rebuilt user list never touches active sessions.
++	usersAccess sync.RWMutex
++	users       []option.AnyTLSUser
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
+@@ -69,6 +76,7 @@
+ 		return nil, err
+ 	}
+ 	inbound.service = service
++	inbound.users = append([]option.AnyTLSUser(nil), options.Users...)
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:           ctx,
+ 		Logger:            logger,
+@@ -123,6 +131,74 @@
+ 
+ type inboundHandler Inbound
+ 
++func (h *Inbound) applyUsers(users []option.AnyTLSUser) {
++	h.service.UpdateUsers(common.Map(users, func(it option.AnyTLSUser) anytls.User {
++		return anytls.User(it)
++	}))
++}
++
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, len(h.users))
++	for index, user := range h.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.AnyTLSUser)
++	if !ok {
++		return E.New("invalid AnyTLS user")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.Password == "" {
++		return E.New("user password is required")
++	}
++
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if existingUser.Password == user.Password {
++			return E.New("password already exists")
++		}
++	}
++	newUsers := append(append([]option.AnyTLSUser(nil), h.users...), user)
++	h.applyUsers(newUsers)
++	h.users = newUsers
++	return nil
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := make([]option.AnyTLSUser, 0, len(h.users))
++	found := false
++	for _, user := range h.users {
++		if strings.EqualFold(user.Name, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	h.applyUsers(newUsers)
++	h.users = newUsers
++	return nil
++}
++
+ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+ 	var metadata adapter.InboundContext
+ 	metadata.Inbound = h.Tag()
+diff -ruN singbox_orig/sing-box-stable/protocol/hysteria2/inbound.go singbox_src/sing-box-stable/protocol/hysteria2/inbound.go
+--- singbox_orig/sing-box-stable/protocol/hysteria2/inbound.go	2026-12-18 18:47:25.223508762 +0000
++++ singbox_src/sing-box-stable/protocol/hysteria2/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -8,6 +8,8 @@
+ 	"net/netip"
+ 	"net/url"
+ 	"os"
++	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -35,14 +37,27 @@
+ 	inbound.Register[option.Hysteria2InboundOptions](registry, C.TypeHysteria2, NewInbound)
+ }
+ 
++var _ adapter.RuntimeUserInbound = (*Inbound)(nil)
++
++// runtimeUser wraps a configured user with a tombstone marker. Removed users
++// keep their slot so the index stored in already authenticated sessions keeps
++// resolving to the same name, but they no longer authenticate.
++type runtimeUser struct {
++	option.Hysteria2User
++	removed bool
++}
++
+ type Inbound struct {
+ 	inbound.Adapter
+-	router       adapter.Router
+-	logger       log.ContextLogger
+-	listener     *listener.Listener
+-	tlsConfig    tls.ServerConfig
+-	service      *hysteria2.Service[int]
+-	userNameList []string
++	router        adapter.Router
++	logger        log.ContextLogger
++	listener      *listener.Listener
++	tlsConfig     tls.ServerConfig
++	service       *hysteria2.Service[int]
++	serviceAccess sync.RWMutex
++	usersAccess   sync.RWMutex
++	users         []runtimeUser
++	userNameList  []string
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2InboundOptions) (adapter.Inbound, error) {
+@@ -210,18 +225,123 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	userList := make([]int, 0, len(options.Users))
+-	userNameList := make([]string, 0, len(options.Users))
+-	userPasswordList := make([]string, 0, len(options.Users))
+-	for index, user := range options.Users {
++	inbound.service = hysteriaService
++	inbound.users = common.Map(options.Users, func(it option.Hysteria2User) runtimeUser {
++		return runtimeUser{Hysteria2User: it}
++	})
++	inbound.rebuildServiceUsers()
++	return inbound, nil
++}
++
++// rebuildServiceUsers pushes the active (non-tombstone) users to the
++// hysteria2 service and rebuilds the index-stable name list.
++func (h *Inbound) rebuildServiceUsers() {
++	userList := make([]int, 0, len(h.users))
++	userPasswordList := make([]string, 0, len(h.users))
++	userNameList := make([]string, len(h.users))
++	for index, user := range h.users {
++		userNameList[index] = user.Name
++		if user.removed {
++			continue
++		}
+ 		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
+ 		userPasswordList = append(userPasswordList, user.Password)
+ 	}
+-	hysteriaService.UpdateUsers(userList, userPasswordList)
+-	inbound.service = hysteriaService
+-	inbound.userNameList = userNameList
+-	return inbound, nil
++	h.service.UpdateUsers(userList, userPasswordList)
++	h.userNameList = userNameList
++}
++
++func (h *Inbound) userName(index int) string {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	if index < 0 || index >= len(h.userNameList) {
++		return ""
++	}
++	return h.userNameList[index]
++}
++
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, 0, len(h.users))
++	for _, user := range h.users {
++		if user.removed {
++			continue
++		}
++		users = append(users, user.Hysteria2User)
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.Hysteria2User)
++	if !ok {
++		return E.New("invalid Hysteria2 user")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.Password == "" {
++		return E.New("user password is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := append([]runtimeUser(nil), h.users...)
++	for index, existingUser := range newUsers {
++		if existingUser.removed {
++			// Tombstone slot: reuse it when the same user is re-added, so
++			// sessions authenticated with this index stay attributed.
++			if strings.EqualFold(existingUser.Name, user.Name) {
++				newUsers[index] = runtimeUser{Hysteria2User: user}
++				h.users = newUsers
++				h.rebuildServiceUsers()
++				return nil
++			}
++			continue
++		}
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if existingUser.Password == user.Password {
++			return E.New("password already exists")
++		}
++	}
++	newUsers = append(newUsers, runtimeUser{Hysteria2User: user})
++	h.users = newUsers
++	h.rebuildServiceUsers()
++	return nil
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := make([]runtimeUser, len(h.users))
++	found := false
++	for index, user := range h.users {
++		if !user.removed && strings.EqualFold(user.Name, name) {
++			found = true
++			// Tombstone: keep the name (attribution of live sessions) but
++			// never authenticate the user again.
++			newUsers[index] = runtimeUser{Hysteria2User: option.Hysteria2User{Name: user.Name}, removed: true}
++			continue
++		}
++		newUsers[index] = user
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	h.users = newUsers
++	h.rebuildServiceUsers()
++	return nil
+ }
+ 
+ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+@@ -237,7 +357,7 @@
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.userName(userID); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -259,7 +379,7 @@
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.userName(userID); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff -ruN singbox_orig/sing-box-stable/protocol/naive/inbound.go singbox_src/sing-box-stable/protocol/naive/inbound.go
+--- singbox_orig/sing-box-stable/protocol/naive/inbound.go	2026-12-18 18:47:25.224508763 +0000
++++ singbox_src/sing-box-stable/protocol/naive/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -6,6 +6,8 @@
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -40,6 +42,8 @@
+ 	inbound.Register[option.NaiveInboundOptions](registry, C.TypeNaive, NewInbound)
+ }
+ 
++var _ adapter.RuntimeUserInbound = (*Inbound)(nil)
++
+ type Inbound struct {
+ 	inbound.Adapter
+ 	ctx              context.Context
+@@ -49,6 +53,9 @@
+ 	listener         *listener.Listener
+ 	network          []string
+ 	networkIsDefault bool
++	serviceAccess    sync.RWMutex
++	usersAccess      sync.RWMutex
++	users            []auth.User
+ 	authenticator    *auth.Authenticator
+ 	tlsConfig        tls.ServerConfig
+ 	httpServer       *http.Server
+@@ -69,6 +76,7 @@
+ 		networkIsDefault: options.Network == "",
+ 		network:          options.Network.Build(),
+ 		authenticator:    auth.NewAuthenticator(options.Users),
++		users:            append([]auth.User(nil), options.Users...),
+ 	}
+ 	if common.Contains(inbound.network, N.NetworkUDP) {
+ 		if options.TLS == nil || !options.TLS.Enabled {
+@@ -161,7 +169,11 @@
+ 	}
+ 	userName, password, authOk := sHttp.ParseBasicAuth(request.Header.Get("Proxy-Authorization"))
+ 	if authOk {
+-		authOk = n.authenticator.Verify(userName, password)
++		if authenticator := n.currentAuthenticator(); authenticator != nil {
++			authOk = authenticator.Verify(userName, password)
++		} else {
++			authOk = false
++		}
+ 	}
+ 	if !authOk {
+ 		rejectHTTP(writer, http.StatusProxyAuthRequired)
+@@ -245,6 +257,79 @@
+ 	n.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", request.RemoteAddr))
+ }
+ 
++func (n *Inbound) currentAuthenticator() *auth.Authenticator {
++	n.usersAccess.RLock()
++	defer n.usersAccess.RUnlock()
++	return n.authenticator
++}
++
++func (n *Inbound) ListUsers(ctx context.Context) []any {
++	n.usersAccess.RLock()
++	defer n.usersAccess.RUnlock()
++	users := make([]any, len(n.users))
++	for index, user := range n.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (n *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(auth.User)
++	if !ok {
++		return E.New("invalid naive user")
++	}
++	if user.Username == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.Password == "" {
++		return E.New("user password is required")
++	}
++
++	n.serviceAccess.Lock()
++	defer n.serviceAccess.Unlock()
++	n.usersAccess.Lock()
++	defer n.usersAccess.Unlock()
++	for _, existingUser := range n.users {
++		if strings.EqualFold(existingUser.Username, user.Username) {
++			return E.New("user ", user.Username, " already exists")
++		}
++	}
++	newUsers := append(append([]auth.User(nil), n.users...), user)
++	// The naive inbound authenticates every request, so replacing the
++	// authenticator is enough: active connections are not affected.
++	n.authenticator = auth.NewAuthenticator(newUsers)
++	n.users = newUsers
++	return nil
++}
++
++func (n *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	n.serviceAccess.Lock()
++	defer n.serviceAccess.Unlock()
++	n.usersAccess.Lock()
++	defer n.usersAccess.Unlock()
++	newUsers := make([]auth.User, 0, len(n.users))
++	found := false
++	for _, user := range n.users {
++		if strings.EqualFold(user.Username, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	// NewAuthenticator returns nil for an empty list; the nil case is
++	// handled by currentAuthenticator (authentication fails, no panic).
++	n.authenticator = auth.NewAuthenticator(newUsers)
++	n.users = newUsers
++	return nil
++}
++
+ func rejectHTTP(writer http.ResponseWriter, statusCode int) {
+ 	hijacker, ok := writer.(http.Hijacker)
+ 	if !ok {
+diff -ruN singbox_orig/sing-box-stable/protocol/shadowtls/inbound.go singbox_src/sing-box-stable/protocol/shadowtls/inbound.go
+--- singbox_orig/sing-box-stable/protocol/shadowtls/inbound.go	2026-12-18 18:47:25.226508764 +0000
++++ singbox_src/sing-box-stable/protocol/shadowtls/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -3,6 +3,8 @@
+ import (
+ 	"context"
+ 	"net"
++	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -24,13 +26,21 @@
+ 	inbound.Register[option.ShadowTLSInboundOptions](registry, C.TypeShadowTLS, NewInbound)
+ }
+ 
++var _ adapter.RuntimeUserInbound = (*Inbound)(nil)
++
+ type Inbound struct {
+ 	inbound.Adapter
+-	router     adapter.Router
+-	logger     logger.ContextLogger
+-	listener   *listener.Listener
+-	service    *shadowtls.Service
+-	references []string
++	router        adapter.Router
++	logger        logger.ContextLogger
++	listener      *listener.Listener
++	serviceAccess sync.RWMutex
++	service       *shadowtls.Service
++	// serviceConfig is the immutable template the service is rebuilt from
++	// when the user list changes at runtime.
++	serviceConfig shadowtls.ServiceConfig
++	usersAccess   sync.RWMutex
++	users         []option.ShadowTLSUser
++	references    []string
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowTLSInboundOptions) (adapter.Inbound, error) {
+@@ -74,7 +84,7 @@
+ 	if options.Handshake.Detour != "" {
+ 		inbound.references = append(inbound.references, options.Handshake.Detour)
+ 	}
+-	service, err := shadowtls.NewService(shadowtls.ServiceConfig{
++	inbound.serviceConfig = shadowtls.ServiceConfig{
+ 		Version:  options.Version,
+ 		Password: options.Password,
+ 		Users: common.Map(options.Users, func(it option.ShadowTLSUser) shadowtls.User {
+@@ -89,11 +99,13 @@
+ 		WildcardSNI:            shadowtls.WildcardSNI(options.WildcardSNI),
+ 		Handler:                (*inboundHandler)(inbound),
+ 		Logger:                 logger,
+-	})
++	}
++	service, err := shadowtls.NewService(inbound.serviceConfig)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	inbound.service = service
++	inbound.users = append([]option.ShadowTLSUser(nil), options.Users...)
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:           ctx,
+ 		Logger:            logger,
+@@ -117,7 +129,10 @@
+ }
+ 
+ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+-	err := h.service.NewConnection(adapter.WithContext(log.ContextWithNewID(ctx), &metadata), conn, metadata.Source, metadata.Destination, onClose)
++	h.serviceAccess.RLock()
++	service := h.service
++	h.serviceAccess.RUnlock()
++	err := service.NewConnection(adapter.WithContext(log.ContextWithNewID(ctx), &metadata), conn, metadata.Source, metadata.Destination, onClose)
+ 	N.CloseOnHandshakeFailure(conn, onClose, err)
+ 	if err != nil {
+ 		if E.IsClosedOrCanceled(err) {
+@@ -128,6 +143,92 @@
+ 	}
+ }
+ 
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, len(h.users))
++	for index, user := range h.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.ShadowTLSUser)
++	if !ok {
++		return E.New("invalid ShadowTLS user")
++	}
++	if h.serviceConfig.Version != 3 {
++		return E.New("runtime user management requires ShadowTLS version 3")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.Password == "" {
++		return E.New("user password is required")
++	}
++
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if existingUser.Password == user.Password {
++			return E.New("password already exists")
++		}
++	}
++	newUsers := append(append([]option.ShadowTLSUser(nil), h.users...), user)
++	return h.applyUsers(newUsers)
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++	if h.serviceConfig.Version != 3 {
++		return E.New("runtime user management requires ShadowTLS version 3")
++	}
++
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := make([]option.ShadowTLSUser, 0, len(h.users))
++	found := false
++	for _, user := range h.users {
++		if strings.EqualFold(user.Name, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	if len(newUsers) == 0 {
++		return E.New("cannot remove the last user of a ShadowTLS v3 inbound")
++	}
++	return h.applyUsers(newUsers)
++}
++
++// applyUsers rebuilds the shadowtls service with the new user list and swaps
++// it in atomically. Connections accepted by the old service instance keep
++// running; new connections authenticate against the new user list.
++func (h *Inbound) applyUsers(newUsers []option.ShadowTLSUser) error {
++	newConfig := h.serviceConfig
++	newConfig.Users = common.Map(newUsers, func(it option.ShadowTLSUser) shadowtls.User {
++		return shadowtls.User(it)
++	})
++	newService, err := shadowtls.NewService(newConfig)
++	if err != nil {
++		return err
++	}
++	h.serviceAccess.Lock()
++	h.service = newService
++	h.serviceAccess.Unlock()
++	h.users = newUsers
++	return nil
++}
++
+ type inboundHandler Inbound
+ 
+ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+diff -ruN singbox_orig/sing-box-stable/protocol/trojan/inbound.go singbox_src/sing-box-stable/protocol/trojan/inbound.go
+--- singbox_orig/sing-box-stable/protocol/trojan/inbound.go	2026-12-18 18:47:25.227508765 +0000
++++ singbox_src/sing-box-stable/protocol/trojan/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -4,6 +4,8 @@
+ 	"context"
+ 	"net"
+ 	"os"
++	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -27,7 +29,10 @@
+ 	inbound.Register[option.TrojanInboundOptions](registry, C.TypeTrojan, NewInbound)
+ }
+ 
+-var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
++var (
++	_ adapter.TCPInjectableInbound = (*Inbound)(nil)
++	_ adapter.RuntimeUserInbound   = (*Inbound)(nil)
++)
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+@@ -35,6 +40,8 @@
+ 	logger                   log.ContextLogger
+ 	listener                 *listener.Listener
+ 	service                  *trojan.Service[int]
++	serviceAccess            sync.RWMutex
++	usersAccess              sync.RWMutex
+ 	users                    []option.TrojanUser
+ 	tlsConfig                tls.ServerConfig
+ 	fallbackAddr             M.Socksaddr
+@@ -91,11 +98,7 @@
+ 		fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
+ 	}
+ 	service := trojan.NewService[int](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
+-	err := service.UpdateUsers(common.MapIndexed(options.Users, func(index int, it option.TrojanUser) int {
+-		return index
+-	}), common.Map(options.Users, func(it option.TrojanUser) string {
+-		return it.Password
+-	}))
++	err := updateTrojanUsers(service, options.Users)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -186,13 +189,102 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	h.serviceAccess.RLock()
+ 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
++	h.serviceAccess.RUnlock()
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+ 	}
+ }
+ 
++func updateTrojanUsers(service *trojan.Service[int], users []option.TrojanUser) error {
++	return service.UpdateUsers(common.MapIndexed(users, func(index int, _ option.TrojanUser) int {
++		return index
++	}), common.Map(users, func(it option.TrojanUser) string {
++		return it.Password
++	}))
++}
++
++func (h *Inbound) userName(index int) string {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	if index < 0 || index >= len(h.users) || h.users[index].Name == "" {
++		return F.ToString(index)
++	}
++	return h.users[index].Name
++}
++
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, len(h.users))
++	for index, user := range h.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.TrojanUser)
++	if !ok {
++		return E.New("invalid Trojan user")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.Password == "" {
++		return E.New("user password is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if existingUser.Password == user.Password {
++			return E.New("password already exists")
++		}
++	}
++	newUsers := append(append([]option.TrojanUser(nil), h.users...), user)
++	if err := updateTrojanUsers(h.service, newUsers); err != nil {
++		return err
++	}
++	h.users = newUsers
++	return nil
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := make([]option.TrojanUser, 0, len(h.users))
++	found := false
++	for _, user := range h.users {
++		if strings.EqualFold(user.Name, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	if err := updateTrojanUsers(h.service, newUsers); err != nil {
++		return err
++	}
++	h.users = newUsers
++	return nil
++}
++
+ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+@@ -201,10 +293,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+@@ -219,10 +309,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
+diff -ruN singbox_orig/sing-box-stable/protocol/vless/inbound.go singbox_src/sing-box-stable/protocol/vless/inbound.go
+--- singbox_orig/sing-box-stable/protocol/vless/inbound.go	2026-12-18 18:47:25.228508765 +0000
++++ singbox_src/sing-box-stable/protocol/vless/inbound.go	2026-12-18 18:42:10.321312654 +0000
+@@ -7,6 +7,7 @@
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -35,20 +36,25 @@
+ 	inbound.Register[option.VLESSInboundOptions](registry, C.TypeVLESS, NewInbound)
+ }
+ 
+-var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
++var (
++	_ adapter.TCPInjectableInbound = (*Inbound)(nil)
++	_ adapter.RuntimeUserInbound  = (*Inbound)(nil)
++)
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+-	ctx        context.Context
+-	router     adapter.ConnectionRouterEx
+-	logger     logger.ContextLogger
+-	listener   *listener.Listener
+-	users      []option.VLESSUser
+-	service    *vless.Service[int]
+-	tlsConfig  tls.ServerConfig
+-	transport  adapter.V2RayServerTransport
+-	decryption *encryption.ServerInstance
+-	references []string
++	ctx           context.Context
++	router        adapter.ConnectionRouterEx
++	logger        logger.ContextLogger
++	listener      *listener.Listener
++	serviceAccess sync.RWMutex
++	usersAccess   sync.RWMutex
++	users         []option.VLESSUser
++	service       *vless.Service[int]
++	tlsConfig     tls.ServerConfig
++	transport     adapter.V2RayServerTransport
++	decryption    *encryption.ServerInstance
++	references    []string
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+@@ -65,13 +71,7 @@
+ 		return nil, err
+ 	}
+ 	service := vless.NewService[int](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
+-	service.UpdateUsers(common.MapIndexed(inbound.users, func(index int, _ option.VLESSUser) int {
+-		return index
+-	}), common.Map(inbound.users, func(it option.VLESSUser) string {
+-		return it.UUID
+-	}), common.Map(inbound.users, func(it option.VLESSUser) string {
+-		return it.Flow
+-	}))
++	updateVLESSUsers(service, inbound.users)
+ 	inbound.service = service
+ 	if options.TLS != nil {
+ 		inbound.tlsConfig, err = tls.NewServerWithOptions(tls.ServerOptions{
+@@ -189,6 +189,91 @@
+ 	h.newConnectionExInternal(ctx, conn, metadata, onClose, canSplice)
+ }
+ 
++func updateVLESSUsers(service *vless.Service[int], users []option.VLESSUser) {
++	service.UpdateUsers(common.MapIndexed(users, func(index int, _ option.VLESSUser) int {
++		return index
++	}), common.Map(users, func(it option.VLESSUser) string {
++		return it.UUID
++	}), common.Map(users, func(it option.VLESSUser) string {
++		return it.Flow
++	}))
++}
++
++func (h *Inbound) userName(index int) string {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	if index < 0 || index >= len(h.users) || h.users[index].Name == "" {
++		return F.ToString(index)
++	}
++	return h.users[index].Name
++}
++
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, len(h.users))
++	for index, user := range h.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.VLESSUser)
++	if !ok {
++		return E.New("invalid VLESS user")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.UUID == "" {
++		return E.New("user uuid is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if strings.EqualFold(existingUser.UUID, user.UUID) {
++			return E.New("uuid already exists")
++		}
++	}
++	newUsers := append(append([]option.VLESSUser(nil), h.users...), user)
++	updateVLESSUsers(h.service, newUsers)
++	h.users = newUsers
++	return nil
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	newUsers := make([]option.VLESSUser, 0, len(h.users))
++	found := false
++	for _, user := range h.users {
++		if strings.EqualFold(user.Name, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	updateVLESSUsers(h.service, newUsers)
++	h.users = newUsers
++	return nil
++}
++
+ func (h *Inbound) newConnectionExInternal(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, canSplice bool) {
+ 	if h.tlsConfig != nil && h.transport == nil {
+ 		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
+@@ -209,7 +294,9 @@
+ 		}
+ 		conn = encConn
+ 	}
++	h.serviceAccess.RLock()
+ 	err := h.service.NewConnectionWithOptions(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose, canSplice)
++	h.serviceAccess.RUnlock()
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+@@ -224,10 +311,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+@@ -242,10 +327,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	if metadata.Destination.Fqdn == packetaddr.SeqPacketMagicAddress {
+diff -ruN singbox_orig/sing-box-stable/protocol/vmess/inbound.go singbox_src/sing-box-stable/protocol/vmess/inbound.go
+--- singbox_orig/sing-box-stable/protocol/vmess/inbound.go	2026-12-18 18:47:25.228508765 +0000
++++ singbox_src/sing-box-stable/protocol/vmess/inbound.go	2026-12-18 18:40:59.011272068 +0000
+@@ -4,6 +4,8 @@
+ 	"context"
+ 	"net"
+ 	"os"
++	"strings"
++	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -32,18 +34,23 @@
+ 	inbound.Register[option.VMessInboundOptions](registry, C.TypeVMess, NewInbound)
+ }
+ 
+-var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
++var (
++	_ adapter.TCPInjectableInbound = (*Inbound)(nil)
++	_ adapter.RuntimeUserInbound   = (*Inbound)(nil)
++)
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+-	ctx       context.Context
+-	router    adapter.ConnectionRouterEx
+-	logger    logger.ContextLogger
+-	listener  *listener.Listener
+-	service   *vmess.Service[int]
+-	users     []option.VMessUser
+-	tlsConfig tls.ServerConfig
+-	transport adapter.V2RayServerTransport
++	ctx           context.Context
++	router        adapter.ConnectionRouterEx
++	logger        logger.ContextLogger
++	listener      *listener.Listener
++	service       *vmess.Service[int]
++	serviceAccess sync.RWMutex
++	usersAccess   sync.RWMutex
++	users         []option.VMessUser
++	tlsConfig     tls.ServerConfig
++	transport     adapter.V2RayServerTransport
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
+@@ -68,13 +75,7 @@
+ 	}
+ 	service := vmess.NewService[int](adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), serviceOptions...)
+ 	inbound.service = service
+-	err = service.UpdateUsers(common.MapIndexed(options.Users, func(index int, it option.VMessUser) int {
+-		return index
+-	}), common.Map(options.Users, func(it option.VMessUser) string {
+-		return it.UUID
+-	}), common.Map(options.Users, func(it option.VMessUser) int {
+-		return it.AlterId
+-	}))
++	err = updateVMessUsers(service, options.Users)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -173,13 +174,115 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	h.serviceAccess.RLock()
+ 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
++	h.serviceAccess.RUnlock()
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+ 	}
+ }
+ 
++func updateVMessUsers(service *vmess.Service[int], users []option.VMessUser) error {
++	return service.UpdateUsers(common.MapIndexed(users, func(index int, _ option.VMessUser) int {
++		return index
++	}), common.Map(users, func(it option.VMessUser) string {
++		return it.UUID
++	}), common.Map(users, func(it option.VMessUser) int {
++		return it.AlterId
++	}))
++}
++
++func (h *Inbound) userName(index int) string {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	if index < 0 || index >= len(h.users) || h.users[index].Name == "" {
++		return F.ToString(index)
++	}
++	return h.users[index].Name
++}
++
++func (h *Inbound) ListUsers(ctx context.Context) []any {
++	h.usersAccess.RLock()
++	defer h.usersAccess.RUnlock()
++	users := make([]any, len(h.users))
++	for index, user := range h.users {
++		users[index] = user
++	}
++	return users
++}
++
++func (h *Inbound) AddUser(ctx context.Context, rawUser any) error {
++	user, ok := rawUser.(option.VMessUser)
++	if !ok {
++		return E.New("invalid VMess user")
++	}
++	if user.Name == "" {
++		return E.New("user name is required for runtime user management")
++	}
++	if user.UUID == "" {
++		return E.New("user uuid is required")
++	}
++	if user.AlterId > 0 {
++		return E.New("runtime VMess user update with alterId > 0 is not supported")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if existingUser.AlterId > 0 {
++			return E.New("runtime VMess user update with alterId > 0 is not supported")
++		}
++		if strings.EqualFold(existingUser.Name, user.Name) {
++			return E.New("user ", user.Name, " already exists")
++		}
++		if strings.EqualFold(existingUser.UUID, user.UUID) {
++			return E.New("uuid already exists")
++		}
++	}
++	newUsers := append(append([]option.VMessUser(nil), h.users...), user)
++	if err := updateVMessUsers(h.service, newUsers); err != nil {
++		return err
++	}
++	h.users = newUsers
++	return nil
++}
++
++func (h *Inbound) RemoveUser(ctx context.Context, name string) error {
++	if name == "" {
++		return E.New("user name is required")
++	}
++
++	h.serviceAccess.Lock()
++	defer h.serviceAccess.Unlock()
++	h.usersAccess.Lock()
++	defer h.usersAccess.Unlock()
++	for _, existingUser := range h.users {
++		if existingUser.AlterId > 0 {
++			return E.New("runtime VMess user update with alterId > 0 is not supported")
++		}
++	}
++	newUsers := make([]option.VMessUser, 0, len(h.users))
++	found := false
++	for _, user := range h.users {
++		if strings.EqualFold(user.Name, name) {
++			found = true
++			continue
++		}
++		newUsers = append(newUsers, user)
++	}
++	if !found {
++		return E.New("user ", name, " not found")
++	}
++	if err := updateVMessUsers(h.service, newUsers); err != nil {
++		return err
++	}
++	h.users = newUsers
++	return nil
++}
++
+ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+@@ -188,10 +291,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+@@ -206,10 +307,8 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
++	user := h.userName(userIndex)
++	if user != F.ToString(userIndex) {
+ 		metadata.User = user
+ 	}
+ 	if metadata.Destination.Fqdn == packetaddr.SeqPacketMagicAddress {
+Binary files singbox_orig/sing-box-stable/sing-box and singbox_src/sing-box-stable/sing-box differ
+diff -ruN singbox_orig/sing-box-stable/test/box_test.go singbox_src/sing-box-stable/test/box_test.go
+--- singbox_orig/sing-box-stable/test/box_test.go	2026-12-18 18:47:25.242508774 +0000
++++ singbox_src/sing-box-stable/test/box_test.go	2026-12-18 18:42:24.827320911 +0000
+@@ -40,6 +40,11 @@
+ 	goleak.VerifyTestMain(integrationTestSuite{tests: tests},
+ 		goleak.IgnoreTopFunction("github.com/panjf2000/ants/v2.(*poolCommon).purgeStaleWorkers"),
+ 		goleak.IgnoreTopFunction("github.com/panjf2000/ants/v2.(*poolCommon).ticktock"),
++		// The anytls session client keeps an idle-session cleanup loop that
++		// sleeps in a plain time.Sleep and exits at most one interval after
++		// the client is closed; it is not a leak, but goleak sees it before
++		// it wakes up.
++		goleak.IgnoreAnyFunction("github.com/anytls/sing-anytls/session.NewClient.func1"),
+ 	)
+ }
+ 
+diff -ruN singbox_orig/sing-box-stable/test/exodus_hot_users_test.go singbox_src/sing-box-stable/test/exodus_hot_users_test.go
+--- singbox_orig/sing-box-stable/test/exodus_hot_users_test.go	1970-01-01 00:00:00.000000000 +0000
++++ singbox_src/sing-box-stable/test/exodus_hot_users_test.go	2026-12-18 18:40:59.012272068 +0000
+@@ -0,0 +1,618 @@
++//go:build with_clash_api && with_v2ray_api
++
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"testing"
++	"time"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/v2rayapi"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/auth"
++	F "github.com/sagernet/sing/common/format"
++	"github.com/sagernet/sing/common/json/badoption"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/protocol/socks"
++
++	"github.com/stretchr/testify/require"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++)
++
++// Exodus hot-user management: users of hysteria2 / naive / anytls / shadowtls
++// inbounds are added and removed at runtime through the Clash API, without
++// restarting the core and without touching active sessions, and the v2ray-api
++// stats service counts hot-added users immediately.
++
++const (
++	hotClashPort    uint16 = 20920
++	hotStartupPort  uint16 = 20921
++	hotClientPort   uint16 = 20922
++	hotServerPort   uint16 = 20923
++	hotTestPort     uint16 = 20924
++	hotV2RayAPIPort uint16 = 20925
++	hotSSDetourPort uint16 = 20926
++	hotClientPort2  uint16 = 20927
++)
++
++func hotMixedInbound(tag string, port uint16) option.Inbound {
++	return option.Inbound{
++		Type: C.TypeMixed,
++		Tag:  tag,
++		Options: &option.HTTPMixedInboundOptions{
++			ListenOptions: option.ListenOptions{
++				Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++				ListenPort: port,
++			},
++		},
++	}
++}
++
++func hotBaseOptions() option.Options {
++	return option.Options{
++		Log: &option.LogOptions{Level: "warning"},
++		Experimental: &option.ExperimentalOptions{
++			ClashAPI: &option.ClashAPIOptions{
++				ExternalController: "127.0.0.1:" + F.ToString(hotClashPort),
++			},
++			V2RayAPI: &option.V2RayAPIOptions{
++				Listen: "127.0.0.1:" + F.ToString(hotV2RayAPIPort),
++				Stats: &option.V2RayStatsServiceOptions{
++					Enabled: true,
++					Users:   []string{"startup-user"},
++				},
++			},
++		},
++	}
++}
++
++func hotDialTCP(port uint16) func() (net.Conn, error) {
++	dialer := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", port), socks.Version5, "", "")
++	return func() (net.Conn, error) {
++		return dialer.DialContext(context.Background(), "tcp", M.ParseSocksaddrHostPort("127.0.0.1", hotTestPort))
++	}
++}
++
++func hotHTTPClient() *http.Client {
++	return &http.Client{Timeout: 10 * time.Second}
++}
++
++func hotAddUser(t *testing.T, tag string, user any) {
++	t.Helper()
++	body, err := json.Marshal(user)
++	require.NoError(t, err)
++	request, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+F.ToString(hotClashPort)+"/inbounds/"+tag+"/users", bytes.NewReader(body))
++	require.NoError(t, err)
++	request.Header.Set("Content-Type", "application/json")
++	response, err := hotHTTPClient().Do(request)
++	require.NoError(t, err)
++	defer response.Body.Close()
++	responseBody, _ := io.ReadAll(response.Body)
++	require.Equal(t, http.StatusCreated, response.StatusCode, string(responseBody))
++}
++
++func hotRemoveUser(t *testing.T, tag, name string) {
++	t.Helper()
++	request, err := http.NewRequest(http.MethodDelete, "http://127.0.0.1:"+F.ToString(hotClashPort)+"/inbounds/"+tag+"/users/"+name, nil)
++	require.NoError(t, err)
++	response, err := hotHTTPClient().Do(request)
++	require.NoError(t, err)
++	defer response.Body.Close()
++	responseBody, _ := io.ReadAll(response.Body)
++	require.Equal(t, http.StatusNoContent, response.StatusCode, string(responseBody))
++}
++
++func hotUserNames(t *testing.T, tag string) []string {
++	t.Helper()
++	response, err := hotHTTPClient().Get("http://127.0.0.1:" + F.ToString(hotClashPort) + "/inbounds/" + tag + "/users")
++	require.NoError(t, err)
++	defer response.Body.Close()
++	require.Equal(t, http.StatusOK, response.StatusCode)
++	var payload struct {
++		Users []struct {
++			Name     string `json:"name"`
++			Username string `json:"username"`
++		} `json:"users"`
++	}
++	require.NoError(t, json.NewDecoder(response.Body).Decode(&payload))
++	names := make([]string, 0, len(payload.Users))
++	for _, user := range payload.Users {
++		if user.Name != "" {
++			names = append(names, user.Name)
++		} else {
++			names = append(names, user.Username)
++		}
++	}
++	return names
++}
++
++func hotExodusMeta(t *testing.T) map[string]bool {
++	t.Helper()
++	response, err := hotHTTPClient().Get("http://127.0.0.1:" + F.ToString(hotClashPort) + "/exodus")
++	require.NoError(t, err)
++	defer response.Body.Close()
++	require.Equal(t, http.StatusOK, response.StatusCode)
++	var meta map[string]bool
++	require.NoError(t, json.NewDecoder(response.Body).Decode(&meta))
++	return meta
++}
++
++func hotStatsValue(t *testing.T, name string) (int64, bool) {
++	t.Helper()
++	conn, err := grpc.NewClient("127.0.0.1:"+F.ToString(hotV2RayAPIPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	require.NoError(t, err)
++	defer conn.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	// sing-box renames the gRPC service to the Xray-compatible name (see the
++	// init in experimental/v2rayapi/stats.go), so the generated client with
++	// its const method path cannot be used here.
++	response := &v2rayapi.GetStatsResponse{}
++	err = conn.Invoke(ctx, "/v2ray.core.app.stats.command.StatsService/GetStats", &v2rayapi.GetStatsRequest{Name: name, Reset_: false}, response)
++	if err != nil {
++		return 0, false
++	}
++	if response.Stat == nil {
++		return 0, false
++	}
++	return response.Stat.Value, true
++}
++
++func TestExodusHotUsersHysteria2(t *testing.T) {
++	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
++	options := hotBaseOptions()
++	options.Inbounds = []option.Inbound{
++		hotMixedInbound("mixed-startup", hotStartupPort),
++		hotMixedInbound("mixed-hot", hotClientPort),
++		hotMixedInbound("mixed-hot2", hotClientPort2),
++		{
++			Type: C.TypeHysteria2,
++			Tag:  "hy2-in",
++			Options: &option.Hysteria2InboundOptions{
++				ListenOptions: option.ListenOptions{
++					Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++					ListenPort: hotServerPort,
++				},
++				UpMbps:   100,
++				DownMbps: 100,
++				Users: []option.Hysteria2User{
++					{Name: "startup-user", Password: "startup-password"},
++				},
++				InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
++					TLS: &option.InboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++						KeyPath:         keyPem,
++					},
++				},
++			},
++		},
++	}
++	options.Outbounds = []option.Outbound{
++		{Type: C.TypeDirect},
++		{
++			Type: C.TypeHysteria2,
++			Tag:  "hy2-out-startup",
++			Options: &option.Hysteria2OutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				UpMbps:   100,
++				DownMbps: 100,
++				Password: "startup-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++		{
++			Type: C.TypeHysteria2,
++			Tag:  "hy2-out-hot",
++			Options: &option.Hysteria2OutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				UpMbps:   100,
++				DownMbps: 100,
++				Password: "hot-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++		{
++			// A second outbound with the hot user credentials: it
++			// establishes its own QUIC session, so it
++			// re-authenticates on every test phase.
++			Type: C.TypeHysteria2,
++			Tag:  "hy2-out-hot2",
++			Options: &option.Hysteria2OutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				UpMbps:   100,
++				DownMbps: 100,
++				Password: "hot-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++	}
++	options.Route = &option.RouteOptions{
++		Rules: []option.Rule{
++			hotRouteRule("mixed-startup", "hy2-out-startup"),
++			hotRouteRule("mixed-hot", "hy2-out-hot"),
++			hotRouteRule("mixed-hot2", "hy2-out-hot2"),
++		},
++	}
++	startInstance(t, options)
++
++	meta := hotExodusMeta(t)
++	require.True(t, meta["runtime_users"])
++	require.True(t, meta["stats_registration"])
++
++	require.ElementsMatch(t, []string{"startup-user"}, hotUserNames(t, "hy2-in"))
++
++	// The startup user works.
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++	// The hot user cannot connect before it is added.
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++
++	// Add the user at runtime: no restart, no listener close.
++	hotAddUser(t, "hy2-in", option.Hysteria2User{Name: "hot-user", Password: "hot-password"})
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	require.ElementsMatch(t, []string{"startup-user", "hot-user"}, hotUserNames(t, "hy2-in"))
++
++	// The startup user keeps working and the v2ray stats service counts the
++	// traffic of the hot-added user immediately.
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++	require.Eventually(t, func() bool {
++		value, loaded := hotStatsValue(t, "user>>>hot-user>>>traffic>>>uplink")
++		return loaded && value > 0
++	}, 15*time.Second, time.Second)
++
++	// Remove the user at runtime: new sessions cannot authenticate anymore.
++	hotRemoveUser(t, "hy2-in", "hot-user")
++	require.ElementsMatch(t, []string{"startup-user"}, hotUserNames(t, "hy2-in"))
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort2)))
++	// The already established QUIC session keeps working (no disruption).
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	// The startup user is unaffected.
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++}
++
++func hotRouteRule(inboundTag, outboundTag string) option.Rule {
++	return option.Rule{
++		Type: C.RuleTypeDefault,
++		DefaultOptions: option.DefaultRule{
++			RawDefaultRule: option.RawDefaultRule{
++				Inbound: []string{inboundTag},
++			},
++			RuleAction: option.RuleAction{
++				Action: C.RuleActionTypeRoute,
++				RouteOptions: option.RouteActionOptions{
++					Outbound: outboundTag,
++				},
++			},
++		},
++	}
++}
++
++func TestExodusHotUsersNaive(t *testing.T) {
++	options := hotBaseOptions()
++	options.Inbounds = []option.Inbound{
++		{
++			Type: C.TypeNaive,
++			Tag:  "naive-in",
++			Options: &option.NaiveInboundOptions{
++				ListenOptions: option.ListenOptions{
++					Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++					ListenPort: hotServerPort,
++				},
++				Network: "tcp",
++				Users: []auth.User{
++					{Username: "startup-user", Password: "startup-password"},
++				},
++			},
++		},
++	}
++	options.Outbounds = []option.Outbound{{Type: C.TypeDirect}}
++	startInstance(t, options)
++
++	require.True(t, hotNaiveConnect(t, "startup-user", "startup-password"))
++	require.False(t, hotNaiveConnect(t, "hot-user", "hot-password"))
++
++	hotAddUser(t, "naive-in", auth.User{Username: "hot-user", Password: "hot-password"})
++	require.True(t, hotNaiveConnect(t, "hot-user", "hot-password"))
++	require.ElementsMatch(t, []string{"startup-user", "hot-user"}, hotUserNames(t, "naive-in"))
++
++	hotRemoveUser(t, "naive-in", "hot-user")
++	require.False(t, hotNaiveConnect(t, "hot-user", "hot-password"))
++	require.True(t, hotNaiveConnect(t, "startup-user", "startup-password"))
++}
++
++func hotNaiveConnect(t *testing.T, username, password string) bool {
++	t.Helper()
++	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+F.ToString(hotServerPort), 5*time.Second)
++	require.NoError(t, err)
++	defer conn.Close()
++	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
++	credentials := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
++	request := "CONNECT 127.0.0.1:80 HTTP/1.1\r\n" +
++		"Host: 127.0.0.1:80\r\n" +
++		"Proxy-Authorization: Basic " + credentials + "\r\n" +
++		"Padding: padding\r\n\r\n"
++	_, err = conn.Write([]byte(request))
++	require.NoError(t, err)
++	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
++	if err != nil {
++		return false
++	}
++	defer response.Body.Close()
++	return response.StatusCode == http.StatusOK
++}
++
++func TestExodusHotUsersAnyTLS(t *testing.T) {
++	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
++	options := hotBaseOptions()
++	options.Inbounds = []option.Inbound{
++		hotMixedInbound("mixed-startup", hotStartupPort),
++		hotMixedInbound("mixed-hot", hotClientPort),
++		hotMixedInbound("mixed-hot2", hotClientPort2),
++		{
++			Type: C.TypeAnyTLS,
++			Tag:  "anytls-in",
++			Options: &option.AnyTLSInboundOptions{
++				ListenOptions: option.ListenOptions{
++					Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++					ListenPort: hotServerPort,
++				},
++				Users: []option.AnyTLSUser{
++					{Name: "startup-user", Password: "startup-password"},
++				},
++				InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
++					TLS: &option.InboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++						KeyPath:         keyPem,
++					},
++				},
++			},
++		},
++	}
++	options.Outbounds = []option.Outbound{
++		{Type: C.TypeDirect},
++		{
++			Type: C.TypeAnyTLS,
++			Tag:  "anytls-out-startup",
++			Options: &option.AnyTLSOutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				Password: "startup-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++		{
++			Type: C.TypeAnyTLS,
++			Tag:  "anytls-out-hot",
++			Options: &option.AnyTLSOutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				Password: "hot-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++		{
++			// A second outbound with the hot user credentials: it opens its
++			// own connection, so it re-authenticates on every test phase.
++			Type: C.TypeAnyTLS,
++			Tag:  "anytls-out-hot2",
++			Options: &option.AnyTLSOutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				Password: "hot-password",
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:         true,
++						ServerName:      "example.org",
++						CertificatePath: certPem,
++					},
++				},
++			},
++		},
++	}
++	options.Route = &option.RouteOptions{
++		Rules: []option.Rule{
++			hotRouteRule("mixed-startup", "anytls-out-startup"),
++			hotRouteRule("mixed-hot", "anytls-out-hot"),
++			hotRouteRule("mixed-hot2", "anytls-out-hot2"),
++		},
++	}
++	startInstance(t, options)
++
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++
++	hotAddUser(t, "anytls-in", option.AnyTLSUser{Name: "hot-user", Password: "hot-password"})
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	require.ElementsMatch(t, []string{"startup-user", "hot-user"}, hotUserNames(t, "anytls-in"))
++
++	hotRemoveUser(t, "anytls-in", "hot-user")
++	// New sessions cannot authenticate anymore.
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort2)))
++	// The already established session keeps working (no disruption).
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++}
++
++func TestExodusHotUsersShadowTLS(t *testing.T) {
++	method := shadowaead_2022.List[0]
++	ssPassword := mkBase64(t, 16)
++	options := hotBaseOptions()
++	options.Inbounds = []option.Inbound{
++		hotMixedInbound("mixed-startup", hotStartupPort),
++		hotMixedInbound("mixed-hot", hotClientPort),
++		{
++			Type: C.TypeShadowTLS,
++			Tag:  "stls-in",
++			Options: &option.ShadowTLSInboundOptions{
++				ListenOptions: option.ListenOptions{
++					Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++					ListenPort: hotServerPort,
++					Detour:     "detour",
++				},
++				Handshake: option.ShadowTLSHandshakeOptions{
++					ServerOptions: option.ServerOptions{
++						Server:     "bing.com",
++						ServerPort: 443,
++					},
++				},
++				Version: 3,
++				Users: []option.ShadowTLSUser{
++					{Name: "startup-user", Password: "startup-password"},
++				},
++			},
++		},
++		{
++			Type: C.TypeShadowsocks,
++			Tag:  "detour",
++			Options: &option.ShadowsocksInboundOptions{
++				ListenOptions: option.ListenOptions{
++					Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
++					ListenPort: hotSSDetourPort,
++				},
++				Method:   method,
++				Password: ssPassword,
++			},
++		},
++	}
++	options.Outbounds = []option.Outbound{
++		{Type: C.TypeDirect, Tag: "direct"}, {Type: C.TypeDirect},
++		{
++			Type: C.TypeShadowsocks,
++			Tag:  "ss-out-startup",
++			Options: &option.ShadowsocksOutboundOptions{
++				Method:   method,
++				Password: ssPassword,
++				DialerOptions: option.DialerOptions{
++					Detour: "stls-out-startup",
++				},
++			},
++		},
++		{
++			Type: C.TypeShadowTLS,
++			Tag:  "stls-out-startup",
++			Options: &option.ShadowTLSOutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:    true,
++						ServerName: "bing.com",
++					},
++				},
++				Version:  3,
++				Password: "startup-password",
++			},
++		},
++		{
++			Type: C.TypeShadowsocks,
++			Tag:  "ss-out-hot",
++			Options: &option.ShadowsocksOutboundOptions{
++				Method:   method,
++				Password: ssPassword,
++				DialerOptions: option.DialerOptions{
++					Detour: "stls-out-hot",
++				},
++			},
++		},
++		{
++			Type: C.TypeShadowTLS,
++			Tag:  "stls-out-hot",
++			Options: &option.ShadowTLSOutboundOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: hotServerPort,
++				},
++				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
++					TLS: &option.OutboundTLSOptions{
++						Enabled:    true,
++						ServerName: "bing.com",
++					},
++				},
++				Version:  3,
++				Password: "hot-password",
++			},
++		},
++	}
++	options.Route = &option.RouteOptions{
++		Rules: []option.Rule{
++			hotRouteRule("mixed-startup", "ss-out-startup"),
++			hotRouteRule("mixed-hot", "ss-out-hot"),
++			hotRouteRule("detour", "direct"),
++		},
++	}
++	startInstance(t, options)
++
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++
++	hotAddUser(t, "stls-in", option.ShadowTLSUser{Name: "hot-user", Password: "hot-password"})
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	require.ElementsMatch(t, []string{"startup-user", "hot-user"}, hotUserNames(t, "stls-in"))
++
++	hotRemoveUser(t, "stls-in", "hot-user")
++	require.Error(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotClientPort)))
++	require.NoError(t, testPingPongWithConn(t, hotTestPort, hotDialTCP(hotStartupPort)))
++}
+diff -ruN singbox_orig/sing-box-stable/test/go.mod singbox_src/sing-box-stable/test/go.mod
+--- singbox_orig/sing-box-stable/test/go.mod	2026-12-18 18:47:25.243508775 +0000
++++ singbox_src/sing-box-stable/test/go.mod	2026-12-18 18:54:31.024764698 +0000
+@@ -292,6 +292,8 @@
+ 
+ replace github.com/sagernet/sing-box => ../
+ 
++require google.golang.org/grpc v1.79.1
++
+ replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-extended-1.1.2
+ 
+ replace github.com/shtorm-7/rmux => ../../rmux
