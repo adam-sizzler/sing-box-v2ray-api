@@ -1,4 +1,4 @@
-name: Build and Release sing-box
+name: Build and Release sing-box hot reload
 
 on:
   workflow_dispatch:
