@@ -1,35 +1,33 @@
-name: Build and Release sing-box test
+name: Build and Release sing-box
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "sing-box version, example: 1.13.5 or v1.13.5. Empty = latest"
+        description: "sing-box version, example: 1.14.9 or v1.14.9. Empty = latest upstream tag"
         required: false
         type: string
         default: ""
   push:
     branches:
       - main
+      - dev
   schedule:
     - cron: "0 */12 * * *"
 
 permissions:
   contents: write
 
-# This workflow is intentionally isolated from the normal release workflow.
-# It creates releases like v1.13.5-test and never touches v1.13.5.
 concurrency:
-  group: sing-box-test-${{ github.ref }}-${{ github.event_name }}-${{ github.event.inputs.version || 'latest' }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 
 env:
   UPSTREAM_REPO: SagerNet/sing-box
-  TEST_SUFFIX: test
 
 jobs:
   calculate_version:
-    name: Calculate test version
+    name: Calculate version
     runs-on: ubuntu-latest
     outputs:
       upstream_version: ${{ steps.get_tag.outputs.upstream_version }}
@@ -47,12 +45,15 @@ jobs:
           repository: ${{ env.UPSTREAM_REPO }}
           fetch-depth: 0
 
-      - name: Get requested or latest upstream tag and derive test tag
+      # Правило изоляции: всё, что выполняется НЕ с ветки main, получает
+      # суффикс -dev (v1.14.9-dev != v1.14.9), так что dev-сборки никогда
+      # не пересекаются с релизами main — ни по тегу, ни по заголовку.
+      - name: Get requested or latest tag and derive release name
         id: get_tag
         shell: bash
         env:
           REQUESTED_VERSION: ${{ github.event.inputs.version }}
-          TEST_SUFFIX: ${{ env.TEST_SUFFIX }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
@@ -60,40 +61,44 @@ jobs:
 
           if [ -n "${REQUESTED_VERSION}" ]; then
             RAW_VERSION="${REQUESTED_VERSION#v}"
-            RAW_VERSION="${RAW_VERSION%-test}"
-            RAW_VERSION="${RAW_VERSION%+test}"
+            RAW_VERSION="${RAW_VERSION%-dev}"
+            RAW_VERSION="${RAW_VERSION%+dev}"
             UPSTREAM_VERSION="${RAW_VERSION}"
-            UPSTREAM_TAG_NAME="v${UPSTREAM_VERSION}"
 
-            if ! git rev-parse -q --verify "refs/tags/${UPSTREAM_TAG_NAME}" >/dev/null; then
-              echo "Requested upstream tag does not exist: ${UPSTREAM_TAG_NAME}"
+            if ! git rev-parse -q --verify "refs/tags/v${UPSTREAM_VERSION}" >/dev/null; then
+              echo "Requested upstream tag does not exist: v${UPSTREAM_VERSION}"
               exit 1
             fi
           else
             UPSTREAM_VERSION="$(git describe --tags --abbrev=0 | sed 's/^v*//')"
-            UPSTREAM_TAG_NAME="v${UPSTREAM_VERSION}"
           fi
 
-          RELEASE_VERSION="${UPSTREAM_VERSION}-${TEST_SUFFIX}"
+          UPSTREAM_TAG_NAME="v${UPSTREAM_VERSION}"
+
+          RELEASE_SUFFIX="-dev"
+          if [ "${REF_NAME}" = "main" ]; then
+            RELEASE_SUFFIX=""
+          fi
+
+          RELEASE_VERSION="${UPSTREAM_VERSION}${RELEASE_SUFFIX}"
           RELEASE_TAG_NAME="v${RELEASE_VERSION}"
 
           echo "Selected upstream tag is: ${UPSTREAM_TAG_NAME}"
           echo "Selected upstream version is: ${UPSTREAM_VERSION}"
-          echo "Test release tag is: ${RELEASE_TAG_NAME}"
-          echo "Test release version is: ${RELEASE_VERSION}"
+          echo "Release tag is: ${RELEASE_TAG_NAME}"
+          echo "Release version is: ${RELEASE_VERSION}"
 
           echo "upstream_version=${UPSTREAM_VERSION}" >> "$GITHUB_OUTPUT"
           echo "upstream_tag_name=${UPSTREAM_TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_tag_name=${RELEASE_TAG_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract changelog from upstream GitHub release
+      - name: Extract changelog from GitHub release
         id: extract_changelog
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UPSTREAM_REPO: ${{ env.UPSTREAM_REPO }}
-          UPSTREAM_TAG_NAME: ${{ steps.get_tag.outputs.upstream_tag_name }}
+          TAG_NAME: ${{ steps.get_tag.outputs.upstream_tag_name }}
         run: |
           set -euo pipefail
 
@@ -101,17 +106,17 @@ jobs:
             curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG_NAME}" \
+              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${TAG_NAME}" \
               | jq -r '.body // "No changelog available"'
           )" || CHANGELOG="No changelog available"
 
           {
             echo "changelog<<EOF"
-            echo "${CHANGELOG}"
+            echo "$CHANGELOG"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check if test release already exists in THIS repo
+      - name: Check if release already exists in THIS repo
         id: check_release
         shell: bash
         env:
@@ -130,31 +135,31 @@ jobs:
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG_NAME}"
           )"
 
-          if [ "${HTTP_CODE}" = "200" ]; then
-            echo "Test release ${RELEASE_TAG_NAME} already exists in ${GITHUB_REPOSITORY}"
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Release ${RELEASE_TAG_NAME} already exists in ${GITHUB_REPOSITORY}"
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
-          elif [ "${HTTP_CODE}" = "404" ]; then
-            echo "Test release ${RELEASE_TAG_NAME} does not exist in ${GITHUB_REPOSITORY}"
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "Release ${RELEASE_TAG_NAME} does not exist in ${GITHUB_REPOSITORY}"
             echo "release_exists=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Unexpected GitHub API response: ${HTTP_CODE}"
+            echo "Unexpected GitHub API response: $HTTP_CODE"
             cat /tmp/release-check.json
             exit 1
           fi
 
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            echo "Manual run: test build is forced"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual run: build is forced"
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-          elif [ "${HTTP_CODE}" = "404" ]; then
-            echo "No existing test release: build is allowed"
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "No existing release: build is allowed"
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Existing test release on non-manual run: build is skipped"
+            echo "Existing release on non-manual run: build is skipped"
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           fi
 
   build_linux:
-    name: Build Linux test
+    name: Build Linux
     needs:
       - calculate_version
     if: needs.calculate_version.outputs.should_build == 'true'
@@ -168,7 +173,7 @@ jobs:
           - { arch: arm64 }
 
     steps:
-      - name: Checkout this repository
+      - name: Checkout this repository (patches)
         uses: actions/checkout@v6
         with:
           path: build-repo
@@ -190,7 +195,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: "go.mod"
+          go-version-file: "sing-box/go.mod"
 
       - name: Cache Go modules
         uses: actions/cache@v4
@@ -198,10 +203,9 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-go-test-${{ matrix.arch }}-${{ hashFiles('sing-box/go.sum') }}
+          key: ${{ runner.os }}-go-${{ matrix.arch }}-${{ hashFiles('sing-box/go.sum') }}
           restore-keys: |
-            ${{ runner.os }}-go-test-${{ matrix.arch }}-
-            ${{ runner.os }}-go-test-
+            ${{ runner.os }}-go-${{ matrix.arch }}-
             ${{ runner.os }}-go-
 
       - name: Download dependencies
@@ -231,7 +235,7 @@ jobs:
           mkdir -p dist
 
           go build -gcflags=all=-e -v -trimpath \
-            -tags "${TAGS}" \
+            -tags "$TAGS" \
             -ldflags "-s -buildid= -X 'github.com/sagernet/sing-box/constant.Version=${VERSION}'" \
             -o "dist/sing-box" \
             ./cmd/sing-box
@@ -247,11 +251,11 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
-          name: linux_test_${{ matrix.arch }}
+          name: linux_${{ matrix.arch }}
           path: artifacts/*
 
   release:
-    name: Create or update test Release
+    name: Create or update Release
     needs:
       - calculate_version
       - build_linux
@@ -272,6 +276,14 @@ jobs:
           echo "Artifacts:"
           find artifacts -type f | sort
 
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum sing-box-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Prepare release notes
         shell: bash
         env:
@@ -281,18 +293,18 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "Test build based on upstream ${UPSTREAM_TAG_NAME}."
+            echo "Built from [${UPSTREAM_REPO}@${UPSTREAM_TAG_NAME}](https://github.com/${UPSTREAM_REPO}/tree/${UPSTREAM_TAG_NAME}) with local patches from this repository."
             echo
-            echo "This release includes local sing-box patches from this repository."
+            echo "Patch: \`patches/sing-box/sing-box-hot-users.patch\` — runtime users for vless/vmess/trojan/hysteria2/naive/anytls/shadowtls(v3) + hot registration in v2ray-api statistics (Clash API \`/inbounds/{tag}/users\`, capability \`GET /exodus\`)."
             echo
             echo "Release tag: ${RELEASE_TAG_NAME}"
             echo
             echo "---"
             echo
-            printf '%s\n' "${CHANGELOG}"
+            printf '%s\n' "$CHANGELOG"
           } > RELEASE_NOTES.md
 
-      - name: Create or update test release
+      - name: Create or update release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -310,7 +322,7 @@ jobs:
           fi
 
           if [ "${RELEASE_EXISTS}" = "true" ]; then
-            echo "Test release ${RELEASE_TAG_NAME} already exists, uploading assets with --clobber"
+            echo "Release ${RELEASE_TAG_NAME} already exists, uploading assets with --clobber"
 
             gh release edit "${RELEASE_TAG_NAME}" \
               --repo "${GITHUB_REPOSITORY}" \
@@ -321,7 +333,7 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
           else
-            echo "Creating test release ${RELEASE_TAG_NAME}"
+            echo "Creating release ${RELEASE_TAG_NAME}"
 
             gh release create "${RELEASE_TAG_NAME}" "${FILES[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
