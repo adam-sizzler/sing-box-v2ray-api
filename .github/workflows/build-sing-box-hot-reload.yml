@@ -11,7 +11,6 @@ on:
   push:
     branches:
       - main
-      - dev
   schedule:
     - cron: "0 */12 * * *"
 
@@ -45,15 +44,14 @@ jobs:
           repository: ${{ env.UPSTREAM_REPO }}
           fetch-depth: 0
 
-      # Правило изоляции: всё, что выполняется НЕ с ветки main, получает
-      # суффикс -dev (v1.14.9-dev != v1.14.9), так что dev-сборки никогда
-      # не пересекаются с релизами main — ни по тегу, ни по заголовку.
+      # Этот workflow ВСЕГДА выпускает dev-релизы с суффиксом -dev.
+      # Суффикс захардкожен, чтобы dev-сборки никогда не пересекались
+      # с релизами upstream SagerNet/sing-box — ни по тегу, ни по заголовку.
       - name: Get requested or latest tag and derive release name
         id: get_tag
         shell: bash
         env:
           REQUESTED_VERSION: ${{ github.event.inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
@@ -75,12 +73,7 @@ jobs:
 
           UPSTREAM_TAG_NAME="v${UPSTREAM_VERSION}"
 
-          RELEASE_SUFFIX="-dev"
-          if [ "${REF_NAME}" = "main" ]; then
-            RELEASE_SUFFIX=""
-          fi
-
-          RELEASE_VERSION="${UPSTREAM_VERSION}${RELEASE_SUFFIX}"
+          RELEASE_VERSION="${UPSTREAM_VERSION}-dev"
           RELEASE_TAG_NAME="v${RELEASE_VERSION}"
 
           echo "Selected upstream tag is: ${UPSTREAM_TAG_NAME}"
